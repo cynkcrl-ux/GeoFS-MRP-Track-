@@ -43,9 +43,13 @@ const BOXES_PATH= path.join(__dirname,'aoboxes.json');
 
 // ── MRP TAG LIST ─────────────────────────────────────────────────────────────
 const MRP_TAGS=[
-  'U','UTP','P','PMC','NKG-KG','SHL','NFS','AEF','RPAF','WANK','NIUF',
-  'RNLAF','RNZAF','USAF','RAAF','TUAF','TASC','UAC','UAEAF','USSR',
-  'BAF','PAF','JASDF','RAF','VKS','EVKS','PRC','MAC','BPYR','FFL',
+  'U','UTP','PMC','USAF','USAF-T','USCAP','USA','FAM','RAF',
+  'USSR','VVS','VMF','RA','GVSU','RVSN','VDV','VBS','MOC','AFSU',
+  'MTO','SSO','FASF','PDRE','BAF','UAEAF','UAE','UAEN','UAEAF-P',
+  'UAE-NOW','AN-81-1','CAE','FAFCS','AFCS','FAA','ARA','SAE','ARG-D',
+  'FAA-T','IGP','FIGP','FIGP-T','RDAF','SPQR','FRU','EER','RAAF',
+  'RAN','PRSEAAF','SEAAF','TNIAU','PLAAF','IAF','U69','AMC','ADC',
+  'ISA-PMC','NTP',
 ];
 
 // ── COLOURS ───────────────────────────────────────────────────────────────────
@@ -76,7 +80,8 @@ function defCfg(gid){
   return{guildId:gid,alertChannel:null,logChannel:null,pingRoles:[],
          territories:[],friendlyTags:[],ignoredCallsigns:[],
          cooldownMin:CDN_MIN,showAllPilots:false,
-         alertMRP:true,alertTagged:true,alertUnknown:false};
+         alertMRP:true,alertTagged:true,alertUnknown:false,
+         radarAutoEnabled:false,radarAutoChannel:null};
 }
 function loadCfg(gid){
   try{ return JSON.parse(fs.readFileSync(cfgPath(gid),'utf8')); }
@@ -495,9 +500,17 @@ const CMDS=[
     .addSubcommand(s=>s.setName('list').setDescription('List ignored')),
 
   new SlashCommandBuilder().setName('radar').setDescription('Live radar snapshot')
-    .addStringOption(o=>o.setName('filter').setDescription('Filter type').setRequired(false)
-      .addChoices({name:'All',value:'all'},{name:'MRP only',value:'mrp'},
-                  {name:'Tagged',value:'tagged'},{name:'Unknown',value:'unknown'})),
+  .addStringOption(o=>o.setName('filter').setDescription('Filter type').setRequired(false)
+    .addChoices({name:'All',value:'all'},{name:'MRP only',value:'mrp'},
+                {name:'Tagged',value:'tagged'},{name:'Unknown',value:'unknown'})),
+
+  new SlashCommandBuilder().setName('radarauto')
+    .setDescription('Automatically post radar snapshots')
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+    .addSubcommand(s=>s.setName('enable').setDescription('Enable automatic radar'))
+    .addSubcommand(s=>s.setName('disable').setDescription('Disable automatic radar'))
+    .addSubcommand(s=>s.setName('channel').setDescription('Set radar channel')
+      .addChannelOption(o=>o.setName('channel').setDescription('Channel').setRequired(true))),
 
   new SlashCommandBuilder().setName('ident').setDescription('Full IDENT card for a callsign')
     .addStringOption(o=>o.setName('callsign').setDescription('Callsign').setRequired(true)),
@@ -536,6 +549,54 @@ async function handleTerritory(i){
         ?cfg.territories.map((t,n)=>`\`${String(n+1).padStart(2,'0')}\` ${t}`).join('\n')
         :'No territories configured.')
       .setFooter({text:`${cfg.territories.length} territories · ${nowZ()}`})],ephemeral:true});
+  }
+}
+
+async function handleRadarAuto(i){
+  const sub=i.options.getSubcommand();
+  const gid=i.guildId;
+  const cfg=loadCfg(gid);
+  cfg.guildId=gid;
+
+  if(sub==='enable'){
+    if(!cfg.radarAutoChannel)
+      return i.reply({
+        content:'❌ Set a channel first with `/radarauto channel`.',
+        ephemeral:true
+      });
+
+    cfg.radarAutoEnabled=true;
+    saveCfg(cfg);
+
+    return i.reply({
+      content:`✅ Auto radar enabled in <#${cfg.radarAutoChannel}> every 10 seconds.`
+    });
+  }
+
+  if(sub==='disable'){
+    cfg.radarAutoEnabled=false;
+    saveCfg(cfg);
+
+    return i.reply({
+      content:'🛑 Auto radar disabled.'
+    });
+  }
+
+  if(sub==='channel'){
+    const ch=i.options.getChannel('channel',true);
+
+    if(!ch.isTextBased())
+      return i.reply({
+        content:'❌ Please select a text channel.',
+        ephemeral:true
+      });
+
+    cfg.radarAutoChannel=ch.id;
+    saveCfg(cfg);
+
+    return i.reply({
+      content:`✅ Auto radar channel set to <#${ch.id}>.`
+    });
   }
 }
 
@@ -766,10 +827,108 @@ async function main(){
     // Pre-warm Osprey identity cache
     fetchOspreyIdentity().catch(()=>{});
     void monitorCycle().catch(e=>console.warn('[MRP] Initial poll:',e.message));
-    setInterval(()=>monitorCycle().catch(e=>console.warn('[MRP] Poll:',e.message)),POLL_MS).unref();
+setInterval(()=>monitorCycle().catch(e=>console.warn('[MRP] Poll:',e.message)),POLL_MS).unref();
+
+setInterval(async()=>{
+  try{
+    const cfgs=allCfgs().filter(
+      cfg=>cfg.radarAutoEnabled&&cfg.radarAutoChannel
+    );
+
+    if(!cfgs.length) return;
+
+    const contacts=await fetchAll();
+
+    for(const cfg of cfgs){
+      try{
+        if(!cfg.territories?.length) continue;
+
+        const channel=await bot.channels.fetch(cfg.radarAutoChannel);
+        if(!channel?.isTextBased()) continue;
+
+        const hits=contacts.filter(c=>{
+          if(!c.cs||!isFinite(c.lat)) return false;
+
+          if(cfg.ignoredCallsigns.some(
+            ic=>ic.toUpperCase()===c.cs.toUpperCase()
+          )) return false;
+
+          const here=boxesAt(c.lat,c.lon);
+
+          if(!cfg.territories.some(
+            t=>here.some(h=>h.toLowerCase()===t.toLowerCase())
+          )) return false;
+
+          return classifyContact(c.cs,cfg.friendlyTags)!=='FRIENDLY';
+        });
+
+        const embeds=[];
+
+        if(!hits.length){
+          embeds.push(
+            new EmbedBuilder()
+              .setColor(COL.CLEAR)
+              .setTitle('📡 RADAR — CLEAR')
+              .setDescription(`No contacts.\n*${cfg.territories.join(', ')}*`)
+              .setFooter({text:nowZ()})
+          );
+        }else{
+          const mrpHits=hits.filter(
+            c=>classifyContact(c.cs,cfg.friendlyTags)==='MRP'
+          );
+
+          const otherHits=hits.filter(
+            c=>classifyContact(c.cs,cfg.friendlyTags)!=='MRP'
+          );
+
+          for(const c of mrpHits.slice(0,4)){
+            const here=boxesAt(c.lat,c.lon)
+              .filter(t=>cfg.territories.some(
+                w=>w.toLowerCase()===t.toLowerCase()
+              ));
+
+            embeds.push(buildIdentEmbed(c,cfg,here));
+          }
+
+          if(otherHits.length||mrpHits.length>4){
+            const remaining=[...mrpHits.slice(4),...otherHits];
+
+            const lines=remaining.map(c=>{
+              const tag=parseTag(c.cs);
+              const cls=classifyContact(c.cs,cfg.friendlyTags);
+              const icon={MRP:'🔵',TAGGED:'🔴',UNKNOWN:'⚫'}[cls]||'⚫';
+
+              const here=boxesAt(c.lat,c.lon)
+                .filter(t=>cfg.territories.some(
+                  w=>w.toLowerCase()===t.toLowerCase()
+                ));
+
+              return`${icon} \`${c.cs}\`${tag?` [${tag}]`:''} | ${here.join('/')||'?'} | ${fmtAlt(c.alt)} | ${fmtSpd(c.spd)}`;
+            });
+
+            embeds.push(
+              new EmbedBuilder()
+                .setColor(COL.SITREP)
+                .setTitle(`📡 RADAR — ${hits.length} CONTACT${hits.length!==1?'S':''}`)
+                .setDescription(lines.join('\n').slice(0,4096)||'—')
+                .setFooter({text:`${hits.length} total · ${nowZ()}`})
+            );
+          }
+        }
+
+        await channel.send({embeds:embeds.slice(0,10)});
+      }catch(e){
+        console.warn(`[MRP] Auto radar ${cfg.guildId}:`,e.message);
+      }
+    }
+  }catch(e){
+    console.warn('[MRP] Auto radar:',e.message);
+  }
+},10000).unref();
   });
 
   bot.on('interactionCreate',async i=>{
+     if (!i.guildId) return;
     if(i.isAutocomplete()) return void await handleAC(i).catch(()=>i.respond([]).catch(()=>{}));
     if(i.isButton()) return void await handleButton(i).catch(e=>{
       console.error('[MRP] Button:',e.message);
@@ -783,6 +942,7 @@ async function main(){
         case'config':    return void await handleConfig(i);
         case'ignore':    return void await handleIgnore(i);
         case'radar':     return void await handleRadar(i);
+        case'radarauto': return void await handleRadarAuto(i);
         case'ident':     return void await handleIdent(i);
         case'sitrep':    return void await handleSitrep(i);
         case'history':   return void await handleHistory(i);
